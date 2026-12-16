@@ -1,4 +1,89 @@
-<!doctype html><html lang="ja"><meta charset="utf-8"><title>Usugami スクロール追従テスト</title>
-<style>body{font-family:system-ui;margin:0;background:#f1f5f9;color:#172033}main{width:1600px;padding:60px}section{height:600px;border-top:4px solid #2563eb;padding:30px;font-size:24px}.target{display:inline-block;width:240px;padding:24px;border:3px solid #e11d48;background:white}header{font-size:20px;margin-bottom:60px}</style>
-<main><header><h1>Usugami スクロール追従テスト</h1><p>赤い枠に丸を描く → Ctrl+Alt+A → スクロール → 丸が同じ枠を囲み続けることを確認。</p><p>縦・横スクロール、スクロールバー、PageDown、ブラウザー倍率100%と125%で確認。</p></header>
-<section><div class="target">目印 A · 上部</div></section><section><div class="target">目印 B · 中央</div></section><section><div class="target" style="margin-left:900px">目印 C · 右側</div></section><section><div class="target">目印 D · 下部</div></section></main></html>
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>図書館の一週間 | 本の森図書館</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f3f6fa; color: #182e45; font: 17px/1.6 "Yu Gothic UI", "Meiryo", sans-serif; }
+    header { background: white; border-bottom: 1px solid #dce4ec; }
+    .wrap { width: 86%; max-width: 1100px; margin: 0 auto; }
+    header .wrap { display: flex; height: 72px; gap: 12px; align-items: center; }
+    .name { font-size: 21px; font-weight: 700; letter-spacing: .07em; }
+    .path { color: #5d6c83; margin-left: auto; font-size: 15px; }
+    .tag { color: #22648f; font-size: 15px; font-weight: 700; letter-spacing: .06em; margin: 34px 0 3px; }
+    h1 { font-size: 38px; letter-spacing: .04em; margin: 0; line-height: 1.4; }
+    p { margin: 10px 0 0; color: #485d71; }
+    section { background: white; border: 1px solid #dae3ed; border-radius: 15px; margin: 30px 0; padding: 24px 34px 30px; }
+    h2 { font-size: 21px; margin: 0; }
+    .unit { font-weight: 400; font-size: 16px; margin-left: 12px; color: #60758d; }
+    .plot { position: relative; height: 240px; margin: 48px 10px 38px 48px; border-bottom: 1px solid #b7c8d8; }
+    .tick { height: 1px; position: absolute; width: 100%; background: #e6edf5; color: #617589; }
+    .tick span { position: absolute; right: calc(100% + 18px); transform: translateY(-50%); font: 15px/1.5 "Segoe UI", sans-serif; }
+    .columns { display: grid; grid-template-columns: repeat(7,1fr); align-items: end; height: 100%; position: relative; }
+    .day { width: 60%; background: #8bb8e4; position: relative; border-radius: 7px 7px 0 0; margin: 0 auto; height: calc(var(--visits) * .5%); }
+    .day.weekend { background: #3679be; }
+    .day b, .day span { position: absolute; left: 50%; transform: translateX(-50%); }
+    .day b { bottom: calc(100% + 8px); font: 600 22px/1.25 "Segoe UI", sans-serif; }
+    .day span { top: calc(100% + 12px); color: #415b74; font-weight: 600; }
+    #box { height: 230px; overflow: auto; margin-top: 16px; border-top: 1px solid #e0e7ef; }
+    table { width: 100%; min-width: 1350px; border-collapse: collapse; text-align: left; font-size: 16px; }
+    td, th { border-bottom: 1px solid #dee6ef; padding: 12px; width: 22%; }
+    th { background: #f3f6fa; position: sticky; top: 0; }
+    aside { padding: 12px 0 100vh; color: #5d6c83; }
+  </style>
+</head>
+<body>
+  <header><div class="wrap">
+    <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+      <path d="M2 6Q9 5 16 10V30Q9 25 2 26Z" fill="#2460a6"/>
+      <path d="M32 6Q25 5 18 10V30Q25 25 32 26Z" fill="#4496bf"/>
+      <path d="M17 7Q17 0 25 1Q24 7 17 7" fill="#54a586"/>
+    </svg>
+    <span class="name">本の森図書館</span><span class="path">図書館について　 /　 利用統計</span>
+  </div></header>
+  <main class="wrap">
+    <div class="tag">利用統計　10月 第2週</div>
+    <h1>図書館の一週間</h1>
+    <p>10月5日から11日までの7日間で、<span id="total">836人</span>が来館しました。</p>
+    <section>
+      <h2>曜日別の来館者数<span class="unit">（人）</span></h2>
+      <div class="plot">
+        <div class="tick" style="bottom:100%"><span>200</span></div>
+        <div class="tick" style="bottom:75%"><span>150</span></div>
+        <div class="tick" style="bottom:50%"><span>100</span></div>
+        <div class="tick" style="bottom:25%"><span>50</span></div>
+        <div class="tick" style="bottom:0"><span>0</span></div>
+        <div class="columns">
+          <div class="day" style="--visits:82"><b>82</b><span>月</span></div>
+          <div class="day" style="--visits:96"><b>96</b><span>火</span></div>
+          <div class="day" style="--visits:104"><b>104</b><span>水</span></div>
+          <div class="day" style="--visits:90"><b>90</b><span>木</span></div>
+          <div class="day" style="--visits:122"><b>122</b><span>金</span></div>
+          <div class="day weekend" style="--visits:184"><b id="peak">184</b><span>土</span></div>
+          <div class="day weekend" style="--visits:158"><b>158</b><span>日</span></div>
+        </div>
+      </div>
+    </section>
+    <section>
+      <h2>午前と午後の内訳</h2>
+      <div id="box" tabindex="0">
+        <table>
+          <thead><tr><th>日付</th><th>午前</th><th>午後</th><th>合計</th><th>天気</th></tr></thead>
+          <tbody>
+            <tr><td>10/5（月）</td><td>34人</td><td>48人</td><td>82人</td><td>晴れ</td></tr>
+            <tr><td>10/6（火）</td><td>36人</td><td>60人</td><td>96人</td><td>晴れ</td></tr>
+            <tr><td>10/7（水）</td><td>48人</td><td>56人</td><td>104人</td><td>曇り</td></tr>
+            <tr><td>10/8（木）</td><td>38人</td><td>52人</td><td>90人</td><td>雨</td></tr>
+            <tr><td>10/9（金）</td><td>52人</td><td>70人</td><td>122人</td><td>曇り</td></tr>
+            <tr><td>10/10（土）</td><td>80人</td><td>104人</td><td>184人</td><td>晴れ</td></tr>
+            <tr><td>10/11（日）</td><td>69人</td><td>89人</td><td>158人</td><td>晴れ</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <aside>スクロール追従のテスト用ページです。図書館名と数値は架空のものです。</aside>
+  </main>
+</body>
+</html>

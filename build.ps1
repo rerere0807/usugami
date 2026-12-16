@@ -1,6 +1,7 @@
-param([switch]$Test, [switch]$Package)
+param([switch]$Test, [switch]$Package, [switch]$BrowserTest, [switch]$Screenshots)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# Keep command-line compilation independent of a local csc.rsp, and only build reviewed sources.
 $root = $PSScriptRoot
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $framework = Split-Path $compiler
@@ -8,29 +9,15 @@ $wpf = Join-Path $framework 'WPF'
 $output = Join-Path $root 'dist'
 $obj = Join-Path $root 'obj'
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'The Windows .NET Framework 4.x compiler was not found.' }
-if ($Test -or $Package) {
+if ($Test -or $Package -or $BrowserTest -or $Screenshots) {
     if (-not (Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) { throw 'Node.js 22 or later is required for extension tests.' }
     $nodeVersion = & node --version
     if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v(\d+)\.' -or [int]$Matches[1] -lt 22) { throw 'Node.js 22 or later is required for extension tests.' }
 }
-New-Item -ItemType Directory -Force -Path $output, $obj, (Join-Path $root 'extension\icons') | Out-Null
-# Remove stale release assets even when a later build or test fails.
-$zip = Join-Path $output 'Usugami-windows.zip'
-$checksum = $zip + '.sha256'
-foreach ($asset in @($zip, $checksum)) { if (Test-Path -LiteralPath $asset) { Remove-Item -LiteralPath $asset -Force } }
-
-function Reset-GeneratedDirectory([string]$path) {
-    $resolved = [System.IO.Path]::GetFullPath($path)
-    $workspace = [System.IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
-    if (-not $resolved.StartsWith($workspace, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Output directory is outside the workspace: $path" }
-    if (Test-Path -LiteralPath $resolved) {
-        # Refuse links/junctions in generated trees before recursive deletion.
-        $entries = @(Get-Item -LiteralPath $output) + @(Get-Item -LiteralPath $resolved) + @(Get-ChildItem -LiteralPath $resolved -Force -Recurse)
-        if ($entries | Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 }) { throw "Generated directory contains a link: $path" }
-        Remove-Item -LiteralPath $resolved -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $resolved | Out-Null
+foreach ($path in @($output, $obj, (Join-Path $root 'extension'), (Join-Path $root 'extension\icons'), (Join-Path $output 'docs'), (Join-Path $output 'extension'), (Join-Path $output 'extension\icons'))) {
+    if ((Test-Path -LiteralPath $path) -and ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Refusing to build through a link: $path" }
 }
+New-Item -ItemType Directory -Force -Path $output, $obj, (Join-Path $root 'extension\icons') | Out-Null
 
 # App / tray / extension icon: gradient tile with two ink waves (the "layers").
 Add-Type -AssemblyName System.Drawing
@@ -82,21 +69,59 @@ foreach ($size in @(16, 32, 48, 128)) {
     if ($null -eq $current -or [Convert]::ToBase64String($current) -ne [Convert]::ToBase64String($bytes)) { [System.IO.File]::WriteAllBytes($iconPath, $bytes) }
 }
 
-$references = @('System.dll', 'System.Core.dll', 'System.Xaml.dll', 'System.Xml.dll', 'System.Xml.Linq.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Runtime.Serialization.dll') | ForEach-Object { '/reference:' + (Join-Path $framework $_) }
+$references = @('System.dll', 'System.Core.dll', 'System.Xaml.dll', 'System.Xml.dll', 'System.Xml.Linq.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Security.dll') | ForEach-Object { '/reference:' + (Join-Path $framework $_) }
 $references += @('PresentationCore.dll', 'PresentationFramework.dll', 'WindowsBase.dll') | ForEach-Object { '/reference:' + (Join-Path $wpf $_) }
-& $compiler /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 ("/win32manifest:" + (Join-Path $root 'app.manifest')) ("/win32icon:" + $icon) ("/resource:" + $icon + ",Usugami.usugami.ico") ("/out:" + (Join-Path $output 'Usugami.exe')) $references (Join-Path $root 'src\Usugami.cs')
+$sources = @('Bridge.cs', 'Checks.cs', 'Documents.cs', 'LocalData.cs', 'ScreenShot.cs', 'Usugami.cs') | ForEach-Object { Join-Path $root "src\$_" }
+& $compiler /nologo /noconfig /target:winexe /platform:anycpu /optimize+ /codepage:65001 ("/win32manifest:" + (Join-Path $root 'app.manifest')) ("/win32icon:" + $icon) ("/resource:" + $icon + ",Usugami.usugami.ico") ("/out:" + (Join-Path $output 'Usugami.exe')) $references $sources
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-foreach ($file in @('README.md', 'SECURITY.md', 'LICENSE')) { Copy-Item -LiteralPath (Join-Path $root $file) -Destination $output -Force }
-$extensionOut = Join-Path $output 'extension'
-Reset-GeneratedDirectory $extensionOut
-# Only reviewed runtime files belong in the release, never local settings or backups.
-$extensionFiles = @('manifest.json', 'background.js', 'content.js', 'options.html', 'options.js', 'options.css', 'icons\icon-16.png', 'icons\icon-32.png', 'icons\icon-48.png', 'icons\icon-128.png')
-New-Item -ItemType Directory -Path (Join-Path $extensionOut 'icons') | Out-Null
-foreach ($file in $extensionFiles) { Copy-Item -LiteralPath (Join-Path (Join-Path $root 'extension') $file) -Destination (Join-Path $extensionOut $file) -Force }
+foreach ($file in @('README.md', 'LICENSE', 'SECURITY.md')) { Copy-Item -LiteralPath (Join-Path $root $file) -Destination $output -Force }
 $docsOut = Join-Path $output 'docs'
-Reset-GeneratedDirectory $docsOut
-Copy-Item -LiteralPath (Join-Path $root 'docs\toolbar.png') -Destination $docsOut -Force
+New-Item -ItemType Directory -Force -Path $docsOut | Out-Null
+$docImages = @('docs\toolbar.png', 'docs\usage.png', 'docs\scroll.png', 'docs\pairing.png')
+$guides = @()
+if (Get-Command ConvertFrom-Markdown -ErrorAction SilentlyContinue) {
+    # The guide is a static, offline view of the same Markdown. Include no scripts or remote assets.
+    $template = [IO.File]::ReadAllText((Join-Path $root 'docs\guide.html'))
+    foreach ($name in @('README', 'SECURITY')) {
+        $body = (ConvertFrom-Markdown -LiteralPath (Join-Path $root "$name.md")).Html
+        # Markdig generates section-N for Japanese headings. Use the actual heading text for local links.
+        $body = $body -creplace '<h2 id="[^"]+">([^<>]+)</h2>', '<h2 id="$1">$1</h2>'
+        $body = $body.Replace('href="SECURITY.md"', 'href="SECURITY.html"')
+        $title = [regex]::Match($body, '<h1[^>]*>([^<>]+)</h1>').Groups[1].Value
+        $links = foreach ($heading in [regex]::Matches($body, '<h2 id="([^"]+)">')) {
+            '<a href="#{0}">{0}</a>' -f $heading.Groups[1].Value
+        }
+        $html = $template.Replace('@@title@@', $title).Replace('@@navigation@@', ($links -join [Environment]::NewLine)).Replace('@@body@@', $body)
+        [IO.File]::WriteAllText((Join-Path $output "$name.html"), $html, [Text.UTF8Encoding]::new($false))
+        $guides += "$name.html"
+    }
+} elseif ($Package) {
+    throw 'Use PowerShell 7 to generate the offline HTML guides for the release package.'
+}
+$extensionOut = Join-Path $output 'extension'
+$extensionFiles = @('manifest.json', 'background.js', 'bridge.js', 'content.js', 'options.html', 'options.js', 'options.css', 'icons\icon-16.png', 'icons\icon-32.png', 'icons\icon-48.png', 'icons\icon-128.png')
+New-Item -ItemType Directory -Force -Path (Join-Path $extensionOut 'icons') | Out-Null
+foreach ($name in $extensionFiles) {
+    Copy-Item -LiteralPath (Join-Path $root "extension\$name") -Destination (Join-Path $extensionOut $name) -Force
+}
 Write-Host "Built: $output\Usugami.exe"
+
+if ($BrowserTest -or $Screenshots) {
+    $harness = Join-Path $obj 'DesktopHarness.exe'
+    & $compiler /nologo /noconfig /target:exe /main:Usugami.DesktopHarness /platform:anycpu /optimize+ /codepage:65001 ("/resource:" + $icon + ",Usugami.usugami.ico") ("/out:" + $harness) $references $sources (Join-Path $root 'tests\DesktopHarness.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the desktop integration test.' }
+    $options = @()
+    if ($Screenshots) { $options += '--screenshots' }
+    & node (Join-Path $root 'tests\browser.test.cjs') $options
+    if ($LASTEXITCODE -ne 0) { throw 'Browser integration tests failed.' }
+}
+
+foreach ($name in $docImages) { Copy-Item -LiteralPath (Join-Path $root $name) -Destination $docsOut -Force }
+
+if (($BrowserTest -or $Screenshots) -and $guides.Count -gt 0) {
+    & node (Join-Path $root 'tests\guide.test.cjs') $output
+    if ($LASTEXITCODE -ne 0) { throw 'Offline guide tests failed.' }
+}
 
 if ($Test -or $Package) {
     $testOutput = Join-Path $output 'self-test.txt'
@@ -111,25 +136,39 @@ if ($Test -or $Package) {
     if ($LASTEXITCODE -ne 0) { throw 'Extension tests failed.' }
 }
 if ($Package) {
-    # Explicit payload prevents unrelated files in dist from entering the release.
-    $payload = @('Usugami.exe', 'README.md', 'SECURITY.md', 'LICENSE', 'extension', 'docs') | ForEach-Object { Join-Path $output $_ }
-    # Compress-Archive on Windows PowerShell 5.1 stores "\" in entry names, which other unzip tools treat as part of the file name.
-    # Build the archive directly so every entry uses the "/" separator the zip format requires.
-    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-    $prefix = [System.IO.Path]::GetFullPath($output).TrimEnd('\') + '\'
-    $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+    # Only distribute files built here. Never include a local browser profile, test outputs or unpacked-extension metadata.
+    $zip = Join-Path $output 'Usugami-windows.zip'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $entries = @('Usugami.exe', 'README.md', 'LICENSE', 'SECURITY.md') + $guides + $docImages + @($extensionFiles | ForEach-Object { "extension\$_" })
+    $temporary = Join-Path $obj ('package-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    if (($entries | Sort-Object -Unique).Count -ne $entries.Count) { throw 'Duplicate release entries.' }
+    foreach ($entry in $entries) {
+        $full = Join-Path $output $entry
+        if ((Get-Item -LiteralPath $full).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing to package a link: $entry" }
+    }
+    $archive = [IO.Compression.ZipFile]::Open($temporary, 'Create')
     try {
-        foreach ($item in $payload) {
-            $files = if (Test-Path -LiteralPath $item -PathType Container) { @(Get-ChildItem -LiteralPath $item -File -Recurse | Sort-Object FullName) } else { @(Get-Item -LiteralPath $item) }
-            foreach ($file in $files) {
-                $entry = $file.FullName.Substring($prefix.Length).Replace('\', '/')
-                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entry, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
-            }
+        foreach ($entry in $entries) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $output $entry), $entry.Replace('\','/'))
         }
     } finally { $archive.Dispose() }
-    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    # LF, as sha256sum -c on macOS/Linux reads a CR as part of the file name.
-    [System.IO.File]::WriteAllText($checksum, "$hash  Usugami-windows.zip`n", [System.Text.Encoding]::ASCII)
+    # Read the archive back and compare every entry, including the exact documentation and screenshots.
+    $archive = [IO.Compression.ZipFile]::OpenRead($temporary)
+    try {
+        if ($archive.Entries.Count -ne $entries.Count) { throw 'Unexpected release archive contents.' }
+        foreach ($entry in $entries) {
+            $item = $archive.GetEntry($entry.Replace('\','/'))
+            if ($null -eq $item) { throw "Missing archive entry: $entry" }
+            $inputStream = $item.Open()
+            try { $inside = (Get-FileHash -Algorithm SHA256 -InputStream $inputStream).Hash }
+            finally { $inputStream.Dispose() }
+            $built = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $output $entry)).Hash
+            if ($inside -ne $built) { throw "Archive entry differs from build: $entry" }
+        }
+        Write-Host "Verified $($entries.Count) release files."
+    } finally { $archive.Dispose() }
+    if (Test-Path -LiteralPath $zip) { [IO.File]::Replace($temporary, $zip, [System.Management.Automation.Language.NullString]::Value) } else { [IO.File]::Move($temporary, $zip) }
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$zip.sha256", "$digest  Usugami-windows.zip" + [char]10, [Text.Encoding]::ASCII)
     Write-Host "Packaged: $zip"
-    Write-Host "SHA-256: $checksum"
 }

@@ -3,6 +3,9 @@ dist/
 obj/
 *.zip
 
+# Local reference checkout of earlier releases
+/Usugami/
+
 # Temporary files
 *.tmp
 self-test.txt
@@ -17,6 +20,7 @@ test-document.*
 *.pem
 *.key
 settings.xml
+recovery.bin
 *.usugami
 *.layer
 

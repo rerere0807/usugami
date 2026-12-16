@@ -1,201 +1,190 @@
-// Run with: node tests/extension.test.cjs
-const { readFileSync } = require('node:fs');
-const vm = require('node:vm');
-const assert = require('node:assert/strict');
-const path = require('node:path');
-const root = path.join(__dirname, '..', 'extension');
+// Run with Node 22+. The live browser + WPF test is in tests/browser.test.cjs.
+const { readFileSync } = require("node:fs");
+const { webcrypto, createHmac } = require("node:crypto");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const root = path.join(__dirname, "..", "extension");
+const source = file => readFileSync(path.join(root, file), "utf8");
 const tick = () => new Promise(resolve => setImmediate(resolve));
-const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
-const flush = async () => { await tick(); await tick(); };
+const wait = async fn => {
+  for (let i = 0; i < 100; i++) { if (fn()) return; await tick(); }
+  assert.fail("Expected asynchronous event");
+};
+const id = "a".repeat(32), page = "1".repeat(32);
 
-async function testContent() {
-  const listeners = {};
-  const frames = [];
-  const sent = [];
-  let heartbeat;
-  const window = { scrollX: 0, scrollY: 100, screenX: 0, screenY: 0, innerWidth: 1000, innerHeight: 700, devicePixelRatio: 1.5,
-    addEventListener(name, handler) { listeners[name] = handler; } };
-  const document = { visibilityState: 'visible', addEventListener(name, handler) { listeners[name] = handler; } };
-  const runtime = { id: 'ext', sendMessage: async m => sent.push(m) };
-  let cleared = false;
-  vm.runInNewContext(readFileSync(path.join(root, 'content.js'), 'utf8'), {
-    window, document, crypto: { getRandomValues: a => a.fill(171) },
-    chrome: { runtime }, clearInterval: () => { cleared = true; },
-    requestAnimationFrame: fn => frames.push(fn), setInterval: fn => { heartbeat = fn; }
+function manifestCheck() {
+  const manifest = JSON.parse(source("manifest.json"));
+  assert.deepEqual(manifest.permissions.sort(), ["activeTab", "scripting", "storage"]);
+  assert.deepEqual(manifest.host_permissions, ["http://127.0.0.1/*"]);
+  assert.equal(manifest.content_scripts, undefined);
+  assert.equal(manifest.web_accessible_resources, undefined);
+  assert.equal(manifest.optional_permissions, undefined);
+  assert.equal(manifest.incognito, "not_allowed");
+  assert.equal(manifest.update_url, undefined);
+  assert.match(manifest.content_security_policy.extension_pages, /default-src 'none'; script-src 'self';/);
+  assert.doesNotMatch(manifest.content_security_policy.extension_pages, /unsafe-eval|unsafe-inline|https?:\/\/(?!127\.0\.0\.1:47831;)/);
+  assert.equal(manifest.externally_connectable, undefined);
+  assert.match(manifest.content_security_policy.extension_pages, /connect-src http:\/\/127\.0\.0\.1:47831;/);
+  for (const script of ["background.js", "options.js", "content.js", "bridge.js"]) new vm.Script(source(script));
+}
+
+async function checkPage() {
+  const frames = new Map(), interval = new Set(), tasks = new Set(), sent = [];
+  let nextFrame = 0, handler;
+  const window = Object.assign(new EventTarget(), { scrollX: 0, scrollY: 300, devicePixelRatio: 1.25,
+    innerWidth: 1100, innerHeight: 680, screenX: 0, screenY: 40,
+    scrollBy({ left, top }) { this.scrollX += left; this.scrollY += top; }
   });
-  const flushFrames = () => { while (frames.length) frames.shift()(); };
-  flushFrames(); assert.equal(sent.at(-1).kind, 'reset');
-  assert.match(sent.at(-1).page, /^[a-f0-9]{32}$/, 'page id without crypto.randomUUID (HTTP pages)');
-  window.scrollY = 325; listeners.scroll(); listeners.scroll();
-  assert.equal(frames.length, 1, 'scroll coalesces to one animation frame');
-  flushFrames(); assert.equal(sent.at(-1).kind, 'scroll'); assert.equal(sent.at(-1).y, 325); assert.equal(sent.at(-1).ratio, 1.5);
-  window.scrollX = 120; listeners.scroll(); flushFrames(); assert.equal(sent.at(-1).x, 120);
-  heartbeat(); flushFrames(); assert.equal(sent.at(-1).kind, 'scroll', 'heartbeat preserves baseline');
-  window.devicePixelRatio = 2; heartbeat(); flushFrames(); assert.equal(sent.at(-1).kind, 'reset', 'zoom resets baseline');
-  const count = sent.length; document.visibilityState = 'hidden'; heartbeat(); flushFrames(); assert.equal(sent.length, count, 'background document stays quiet');
-  document.visibilityState = 'visible'; listeners.visibilitychange(); flushFrames(); assert.equal(sent.at(-1).kind, 'reset', 'visible document starts a fresh baseline');
-  runtime.id = undefined; heartbeat(); flushFrames(); assert.equal(cleared, true, 'orphaned script stops its heartbeat');
+  window.top = window;
+  const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const runtime = { id, sendMessage: async message => { sent.push(message); return {}; },
+    onMessage: { addListener(fn) { handler = fn; }, removeListener(fn) { if (handler === fn) handler = undefined; } } };
+  const context = vm.createContext({ window, document, location: { protocol: "http:" }, AbortController,
+    chrome: { runtime }, setInterval(fn) { interval.add(fn); return fn; }, clearInterval(fn) { interval.delete(fn); },
+    setTimeout(fn) { tasks.add(fn); return fn; }, clearTimeout(fn) { tasks.delete(fn); },
+    requestAnimationFrame(fn) { frames.set(++nextFrame, fn); return nextFrame; }, cancelAnimationFrame(n) { frames.delete(n); } });
+  const flush = () => { for (const [n, fn] of frames) { frames.delete(n); fn(); } };
+  const send = message => { let answer; handler({ ...message, page }, { id }, r => { answer = r; }); return answer; };
+  assert.equal(vm.runInContext(source("content.js"), context), true);
+  flush(); assert.equal(sent.length, 0, "no data before activation");
+  assert.equal(send({ type: "usugami-begin" }).started, true);
+  flush(); assert.equal(sent[0].kind, "reset"); assert.equal(sent[0].y, 300);
+  window.scrollY = 501.5;
+  window.dispatchEvent(new Event("scroll")); window.dispatchEvent(new Event("scroll"));
+  assert.equal(frames.size, 1); flush();
+  assert.equal(sent.at(-1).kind, "scroll"); assert.equal(sent.at(-1).y, 501.5);
+  send({ type: "usugami-wheel", dx: 125, dy: -125 }); flush();
+  assert.equal(window.scrollX, 100); assert.equal(window.scrollY, 401.5);
+  send({ type: "usugami-wheel", dx: 2401, dy: -125 }); flush(); assert.equal(window.scrollX, 100);
+  window.devicePixelRatio = 2; interval.forEach(fn => fn()); flush(); assert.equal(sent.at(-1).kind, "reset");
+  vm.runInContext(source("content.js"), context); send({ type: "usugami-begin" }); flush();
+  assert.equal(interval.size, 1, "reinjection does not accumulate listeners");
+  document.visibilityState = "hidden"; document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(sent.at(-1).type, "usugami-end");
+  assert.equal(interval.size, 0); assert.equal(tasks.size, 0); assert.equal(handler, undefined);
+  const before = sent.length; window.dispatchEvent(new Event("scroll")); flush(); assert.equal(sent.length, before);
 }
 
-function backgroundHarness(options = {}) {
-  let handler, focusHandler, activatedHandler, storageHandler;
-  const sent = [], badges = [], accessLevels = [];
-  const h = {
-    sent, badges, accessLevels, storedKey: 'a'.repeat(32), status: 204,
-    getStorage: async () => ({ connectionKey: h.storedKey }),
-    getLastFocused: async () => ({ id: 10 }),
-    getTab: async id => ({ id, windowId: 10, active: true }),
-    getWindow: async id => ({ id, focused: false }),
-    fetch: async () => ({ ok: h.status >= 200 && h.status < 300, status: h.status }),
-    ...options
-  };
-  const context = {
-    chrome: {
-      windows: { WINDOW_ID_NONE: -1, onFocusChanged: { addListener: fn => { focusHandler = fn; } }, getLastFocused: () => h.getLastFocused(), get: id => h.getWindow(id) },
-      tabs: { onActivated: { addListener: fn => { activatedHandler = fn; } }, get: id => h.getTab(id) },
-      storage: {
-        local: { get: () => h.getStorage(), setAccessLevel: async value => { accessLevels.push(value.accessLevel); if (h.storageIsolationFails) throw new Error('unavailable'); } },
-        onChanged: { addListener: fn => { storageHandler = fn; } }
-      },
-      runtime: { id: 'ext', getURL: file => `chrome-extension://ext/${file}`, onMessage: { addListener: fn => { handler = fn; } } },
-      action: { setBadgeText: async badge => badges.push(badge.text), setBadgeBackgroundColor: async () => {} }
-    },
-    fetch: async (url, options) => { sent.push({ url, ...options, body: JSON.parse(options.body) }); return h.fetch(options); },
-    AbortController, Date, setTimeout, clearTimeout
-  };
-  vm.runInNewContext(readFileSync(path.join(root, 'background.js'), 'utf8'), context);
-  h.message = (changes = {}, senderChanges = {}) => handler({ type: 'usugami-scroll', kind: 'scroll', page: 'b'.repeat(32), x: 0, y: 0, ratio: 1.25, ...changes },
-    { id: 'ext', url: 'https://example.test/private-page', origin: 'https://example.test', tab: { id: 5, windowId: 10, active: true }, frameId: 0, documentLifecycle: 'active', ...senderChanges });
-  h.state = (sender = { id: 'ext', url: 'chrome-extension://ext/options.html' }) => { let result; handler({ type: 'usugami-status' }, sender, r => { result = r; }); return result; };
-  h.focus = id => focusHandler(id);
-  h.activate = (tabId, windowId = 10) => activatedHandler({ tabId, windowId });
-  h.changeKey = (key, area = 'local') => { h.storedKey = key; storageHandler({ connectionKey: { newValue: key } }, area); };
-  return h;
-}
-
-async function testBackground() {
-  const h = backgroundHarness(); await flush();
-  h.message(); await flush();
-  assert.equal(h.sent.length, 1); assert.equal(h.sent[0].body.kind, 'reset');
-  assert.deepEqual(h.accessLevels, ['TRUSTED_CONTEXTS'], 'content scripts cannot access the stored key');
-  h.focus(-1); // Drawing toolbar gets focus; retain the browser's scroll baseline.
-  h.message({ y: 400 }); await flush();
-  assert.equal(h.sent.length, 2); assert.equal(h.sent[1].body.kind, 'scroll'); assert.equal(h.sent[1].body.y, 400);
-  assert.equal(h.sent[1].headers['X-Usugami-Key'], 'a'.repeat(32));
-  assert.equal(h.sent[1].redirect, 'error', 'a redirect cannot forward the key to another destination');
-  assert.equal(h.sent[1].credentials, 'omit'); assert.equal(h.sent[1].cache, 'no-store'); assert.equal(h.sent[1].referrerPolicy, 'no-referrer');
-  for (const sender of [{ frameId: 2 }, { tab: { id: 5, windowId: 10, active: false } }, { tab: { id: 5, windowId: 20, active: true } }, { id: 'other-extension' }, { origin: 'file://' }, { documentLifecycle: 'prerender' }]) {
-    h.message({}, sender); await flush();
-  }
-  assert.equal(h.sent.length, 2, 'inactive/foreign/frame/non-HTTP/prerender senders are ignored');
-  assert.deepEqual(Object.keys(h.sent[1].body).sort(), ['kind', 'page', 'ratio', 'x', 'y'], 'no URL or page content transmitted');
-  assert.equal(h.state().state, 'ok'); assert.equal(h.badges.at(-1), 'ON');
-  assert.equal(h.state({ id: 'ext', url: 'https://example.test' }), undefined, 'web pages cannot query status');
-  assert.equal(h.state({ id: 'ext', url: 'chrome-extension://ext/options.html', tab: { id: 100 } }).state, 'ok', 'settings in a tab can query status');
-  h.status = 403; h.message(); await flush();
-  assert.equal(h.state().state, 'badkey'); assert.equal(h.badges.at(-1), 'KEY');
-  h.status = 204; h.message(); await flush();
-  assert.equal(h.sent.at(-1).body.kind, 'reset', 'rejection forces a fresh baseline');
-  h.storedKey = 'not-a-key'; const count = h.sent.length;
-  h.message(); await flush();
-  assert.equal(h.sent.length, count, 'no request without a valid key'); assert.equal(h.state().state, 'nokey');
-  for (const malformedKey of ['a'.repeat(32) + '\n', ['a'.repeat(32)], { toString: () => 'a'.repeat(32) }]) {
-    h.storedKey = malformedKey; h.message(); await flush();
-  }
-  assert.equal(h.sent.length, count, 'newline-terminated or non-string keys are rejected');
-  h.storedKey = 'a'.repeat(32);
-  for (const bad of [{ x: NaN }, { y: Infinity }, { ratio: 50 }, { ratio: 0.01 }, { page: '<script>' }, { page: 'a'.repeat(65) }, { page: 'a'.repeat(32) + '\n' }, { page: ['a'.repeat(32)] }, { kind: 'evil' }, { x: '1' }]) {
-    h.message(bad); await flush();
-  }
-  assert.equal(h.sent.length, count, 'malformed messages are dropped');
-  h.getTab = async () => ({ id: 5, windowId: 10, active: false });
-  h.message(); await flush(); assert.equal(h.sent.length, count, 'stale active flag is checked against the current tab');
-}
-
-async function testRacesAndFailures() {
-  const h = backgroundHarness(); await flush(); h.message(); await flush();
-  const failure = deferred(); h.fetch = () => failure.promise;
-  h.message({ y: 10 }); await flush(); h.message({ y: 20 }); await flush();
-  h.fetch = async () => ({ ok: true, status: 204 }); failure.resolve({ ok: false, status: 403 }); await flush();
-  assert.equal(h.sent.at(-1).body.y, 20); assert.equal(h.sent.at(-1).body.kind, 'reset', 'an already queued scroll resets after a failed in-flight request');
-
-  const oldValidation = deferred(), newValidation = deferred(); let validation = 0;
-  h.getWindow = () => (++validation === 1 ? oldValidation.promise : newValidation.promise);
-  const count = h.sent.length;
-  h.message({ y: 30 }); h.message({ y: 40 });
-  newValidation.resolve({ id: 10, focused: false }); await flush();
-  oldValidation.resolve({ id: 10, focused: false }); await flush();
-  assert.equal(h.sent.length, count + 1); assert.equal(h.sent.at(-1).body.y, 40, 'out-of-order browser API replies never send an older scroll');
-
-  const changingTab = deferred(); h.getWindow = () => changingTab.promise;
-  h.message({ y: 50 }); h.activate(6); changingTab.resolve({ id: 10, focused: false }); await flush();
-  assert.equal(h.sent.length, count + 1, 'a tab switch cancels pending validation from the previous tab');
-  h.getWindow = async id => ({ id, focused: false }); h.message({ y: 60 }, { tab: { id: 6, windowId: 10, active: true } }); await flush();
-  assert.equal(h.sent.at(-1).body.kind, 'reset');
-
-  let aborted = false;
-  h.fetch = options => new Promise((resolve, reject) => options.signal.addEventListener('abort', () => { aborted = true; reject(new Error('aborted')); }, { once: true }));
-  h.message({ y: 70 }); await flush(); h.changeKey('c'.repeat(32));
-  h.fetch = async () => ({ ok: true, status: 204 }); h.message({ y: 80 }); await flush();
-  assert.equal(aborted, true, 'changing the connection key aborts old-key requests');
-  assert.equal(h.sent.at(-1).headers['X-Usugami-Key'], 'c'.repeat(32)); assert.equal(h.sent.at(-1).body.kind, 'reset'); assert.equal(h.state().state, 'ok', 'stale aborted request does not overwrite the new connection state');
-
-  h.getStorage = async () => { throw new Error('storage read failed'); };
-  const beforeError = h.sent.length; h.message(); await flush();
-  assert.equal(h.sent.length, beforeError); assert.equal(h.state().state, 'storage', 'storage failure is handled without an unhandled rejection');
-  const isolated = backgroundHarness({ storageIsolationFails: true }); await flush(); isolated.message(); await flush();
-  assert.equal(isolated.sent.length, 0); assert.equal(isolated.state().state, 'storage', 'connection fails closed if key storage cannot be isolated');
-
-  const initialFocus = deferred();
-  const startup = backgroundHarness({ getLastFocused: () => initialFocus.promise, getTab: async id => ({ id, windowId: 20, active: true }) });
-  startup.focus(20); startup.message({}, { tab: { id: 7, windowId: 20, active: true } });
-  initialFocus.resolve({ id: 10 }); await flush();
-  assert.equal(startup.sent.length, 1, 'late startup lookup cannot replace a newer focused window');
-
-  const unavailable = backgroundHarness({ fetch: async () => { throw new Error('connection refused'); } }); await flush();
-  unavailable.message(); await flush(); assert.equal(unavailable.state().state, 'error');
-  unavailable.fetch = async () => ({ ok: true, status: 204 }); unavailable.message(); await flush();
-  assert.equal(unavailable.sent.at(-1).body.kind, 'reset', 'reconnecting after a network failure starts from a fresh baseline');
-}
-
-async function testOptions() {
-  const elements = {};
-  for (const id of ['key', 'message', 'statusCard', 'stateTitle', 'stateDetail', 'reveal', 'settings']) {
-    elements[id] = { value: '', type: 'password', dataset: {}, listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; }, setAttribute() {} };
-  }
-  let storedKey = 'a'.repeat(32), failSave = false, failRead = false, refresh;
-  const writes = [], accessLevels = [];
-  vm.runInNewContext(readFileSync(path.join(root, 'options.js'), 'utf8'), {
-    document: { getElementById: id => elements[id] },
-    chrome: {
-      storage: { local: {
-        setAccessLevel: async options => accessLevels.push(options.accessLevel),
-        get: async () => { if (failRead) throw new Error('read failed'); return { connectionKey: storedKey }; },
-        set: async value => { if (failSave) throw new Error('write failed'); writes.push(value); storedKey = value.connectionKey; }
-      } },
-      runtime: { sendMessage: async () => ({ state: '__proto__', at: Date.now() }) }
-    },
-    Date, setInterval: fn => { refresh = fn; }
+async function checkClient() {
+  const seen = [];
+  const context = vm.createContext({
+    TextEncoder, crypto: webcrypto, AbortController, setTimeout, clearTimeout, chrome: { runtime: { id } },
+    fetch: async (url, options) => {
+      seen.push({ url, options });
+      return { status: 204, headers: { get: name => name.endsWith("Result") ? page : "c".repeat(64) } };
+    }
   });
-  elements.key.value = 'd'.repeat(32); await flush();
-  assert.equal(elements.key.value, 'd'.repeat(32), 'late initial storage read does not overwrite a key being entered');
-  assert.deepEqual(accessLevels, ['TRUSTED_CONTEXTS']);
-  const submit = () => elements.settings.listeners.submit({ preventDefault() {} });
-  elements.key.value = 'invalid'; await submit(); assert.equal(writes.length, 0);
-  assert.equal(elements.message.className, 'error', 'invalid key is rejected before saving');
-  elements.key.value = `  ${'A'.repeat(32)}  `; await submit(); await flush();
-  assert.equal(writes.at(-1).connectionKey, 'a'.repeat(32), 'pasted keys are normalized');
-  assert.equal(elements.statusCard.dataset.state, 'idle', 'unknown service-worker status cannot crash the popup');
-  failSave = true; await submit(); assert.equal(elements.message.className, 'error'); assert.match(elements.message.textContent, /保存できません/);
-  failRead = true; await refresh(); assert.equal(elements.statusCard.dataset.state, 'storage', 'storage failures are handled without an unhandled rejection');
-  failRead = false;
-  for (const malformedKey of ['a'.repeat(32) + '\n', ['a'.repeat(32)]]) {
-    storedKey = malformedKey; await refresh(); assert.equal(elements.statusCard.dataset.state, 'nokey', 'stored keys require an exact string without trailing newlines');
-  }
+  vm.runInContext(source("bridge.js"), context);
+  const api = vm.runInContext("UsugamiBridge", context);
+  const pairing = "d".repeat(32);
+  const key = await api.importKey(pairing);
+  assert.equal(key.extractable, false);
+  await assert.rejects(api.connect({ id, key }, new AbortController().signal), /badkey/);
+  assert.equal(seen.length, 1, "no scroll sent to unverified listener");
+  assert.equal(seen[0].url, "http://127.0.0.1:47831/v2/hello");
+  assert.equal(seen[0].options.redirect, "error"); assert.equal(seen[0].options.credentials, "omit");
+  assert.equal(JSON.stringify(seen).includes(pairing), false);
+  assert.equal(seen[0].options.referrerPolicy, "no-referrer");
+  assert.equal(seen[0].options.cache, "no-store");
+  assert.equal(api.validKey(pairing + "\n"), false);
+  await assert.rejects(api.pair(key, new AbortController().signal), /badkey/);
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].url, "http://127.0.0.1:47831/v2/pair");
+  assert.equal(seen[1].options.body.length, 376);
+  assert.equal(JSON.stringify(seen).includes(pairing), false, "registration code is never transmitted");
+  const sign = text => createHmac("sha256", pairing).update("usugami/2\n" + text).digest("hex");
+  let count = 0;
+  context.fetch = async (url, options) => {
+    const route = url.split("/").at(-1), body = options.body;
+    const sequence = options.headers["X-Usugami-Sequence"];
+    const result = route === "hello" ? page : route === "wheel" ? "120,30" : "ok";
+    const signed = [route, page, sequence, body].join("\n");
+    const proof = route === "hello" ? sign("hello\n" + body + "\n" + page) : sign("response\n" + signed + "\n" + result);
+    if (route !== "hello") assert.equal(options.headers["X-Usugami-Proof"], sign("request\n" + signed));
+    ++count;
+    const wire = count === 2 ? "119,30" : result;
+    return { status: 204, headers: { get: name => name.endsWith("Result") ? wire : proof } };
+  };
+  const ctl = new AbortController();
+  const channel = await api.connect({ id, key }, ctl.signal);
+  await assert.rejects(channel.send("wheel", {}), /badkey/, "tampered wheel response");
+  assert.equal((await channel.send("wheel", {})).dy, 30);
+  await assert.rejects(channel.send("other", {}), /invalid/);
+  ctl.abort();
+  await assert.rejects(channel.send("wheel", {}), /stopped/);
+  assert.equal(count, 3, "no requests for invalid or aborted commands");
 }
 
+async function checkWorker() {
+  const event = () => ({ addListener(fn) { this.fire = fn; } });
+  const events = { onActivated: event(), onRemoved: event(), onUpdated: event(), onDetached: event() };
+  const onMessage = event(), onFocusChanged = event(), calls = [], scripts = [], badges = [], delivers = [];
+  const tab = { id: 5, windowId: 10, active: true, url: "https://example.test/hidden-title" };
+  let connected = false, hold, activate, key = false;
+  const popup = { id, url: "chrome-extension://" + id + "/options.html" };
+  const sender = { id, tab, frameId: 0, documentId: "doc-1" };
+  const api = { random: () => page, validKey: k => typeof k === "string" && /^[a-f0-9]{32}$/.test(k),
+    loadKey: async () => null, importKey: async k => ({ opaque: true }), saveKey: async () => { key = true; },
+    pair: async k => { if (!connected) throw new Error("badkey"); return { id, key: k }; },
+    forget: async () => { key = false; },
+    connect: async (k, signal) => {
+      if (!connected) throw new Error("badkey");
+      return { send: async (method, data) => {
+        if (method === "wheel") return new Promise((resolve, reject) => signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true }));
+        calls.push({ method, data });
+        if (hold && method === "scroll") await new Promise(resolve => { activate = resolve; });
+      } };
+    }
+  };
+  const chrome = {
+    storage: { local: { remove: async () => {} } },
+    tabs: { ...events, query: async () => [tab], get: async () => tab, sendMessage: async (target, message, opts) => {
+      delivers.push({ target, message, opts }); return { started: true };
+    } },
+    windows: { WINDOW_ID_NONE: -1, onFocusChanged, get: async () => ({ focused: true }) },
+    scripting: { executeScript: async args => { scripts.push(args); return [{ frameId: 0, documentId: "doc-1", result: true }]; } },
+    runtime: { id, getURL: () => popup.url, onMessage },
+    action: { setBadgeText: async ({ text }) => badges.push(text), setBadgeBackgroundColor: async () => {} }
+  };
+  vm.runInNewContext(source("background.js"), { chrome, UsugamiBridge: api, importScripts() {}, AbortController, setTimeout, clearTimeout });
+  function command(message) { return new Promise(resolve => onMessage.fire(message, popup, resolve)); }
+  function send(message, from = sender) { let result; onMessage.fire(message, from, r => { result = r; }); return result; }
+  const scroll = { type: "usugami-scroll", page, kind: "scroll", x: 0, y: 30, ratio: 1, url: tab.url };
+  assert.equal((await command({ type: "usugami-status" })).state, "nokey");
+  assert.equal(send(scroll).stop, true);
+  assert.equal((await command({ type: "usugami-start", key: "invalid" })).invalid, true);
+  assert.equal((await command({ type: "usugami-start", key: id })).state, "badkey");
+  assert.equal(key, false, "a rejected pairing must not be stored");
+  assert.equal(scripts.length, 0, "no script on unverified page");
+  connected = true;
+  await command({ type: "usugami-start", key: id });
+  assert.equal(scripts.length, 1); assert.equal(scripts[0].world, "ISOLATED");
+  assert.equal(delivers.at(-1).opts.documentId, sender.documentId);
+  for (const invalid of [{ frameId: 2 }, { documentId: "doc-2" }, { id: "wrong" }, { tab: { ...tab, id: 212 } }]) send(scroll, { ...sender, ...invalid });
+  for (const m of [{ x: "1" }, { y: Infinity }, { ratio: 0 }, { kind: "move" }, { page: "other" }]) send({ ...scroll, ...m });
+  send({ type: "usugami-forget", page }); assert.equal(key, true);
+  assert.equal(calls.length, 0);
+  send(scroll); await tick();
+  assert.equal(calls[0].data.kind, "reset");
+  assert.deepEqual(Object.keys(calls[0].data).sort(), ["kind", "page", "ratio", "x", "y"]);
+  assert.equal(badges.at(-1), "ON");
+  hold = true; send({ ...scroll, y: 55 }); await wait(() => activate);
+  send({ ...scroll, y: 56 }); send({ ...scroll, y: 120 }); send({ ...scroll, y: 160 });
+  hold = false; activate(); await tick(); assert.deepEqual(calls.map(c => c.data.y), [30, 55, 160]);
+  onFocusChanged.fire(-1); await tick(); assert.equal((await command({ type: "usugami-status" })).active, true);
+  events.onActivated.fire({ tabId: 7, windowId: 10 }); await tick();
+  assert.equal(calls.at(-1).method, "stop");
+  assert.equal(send(scroll).stop, true, "old documents cannot resume after leaving the tab");
+  assert.equal((await command({ type: "usugami-forget" })).paired, false);
+  assert.equal(key, false);
+  tab.incognito = true;
+  assert.equal((await command({ type: "usugami-start", key: id })).state, "blocked");
+  tab.incognito = false;
+  tab.url = "chrome://settings"; await command({ type: "usugami-start", key: id });
+  assert.equal(scripts.length, 1);
+}
 (async () => {
-  await testContent(); await testBackground(); await testRacesAndFailures(); await testOptions();
-  console.log('PASS: content coalescing/zoom/visibility/lifecycle; background authentication, least privilege, sender validation, privacy, safe fetch, connection status, out-of-order replies, tab/key changes, queued failure recovery, storage failures; settings key validation, normalization, async initialization and save errors.');
+  manifestCheck(); await checkPage(); await checkClient(); await checkWorker();
+  console.log("PASS: opt-in permissions, one-time pairing privacy, wheel response integrity, start/stop, cleanup, DPI-aware wheel, server verification, non-extractable keys, document and tab scope, validation, coalescing and no URL forwarding.");
 })().catch(error => { console.error(error); process.exitCode = 1; });
-

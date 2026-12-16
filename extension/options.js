@@ -1,69 +1,91 @@
-const key = document.getElementById("key");
-const message = document.getElementById("message");
-const card = document.getElementById("statusCard");
-const storageReady = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).then(() => true, () => false);
-let refreshSequence = 0;
-let saving = false;
+"use strict";
+const element = id => document.getElementById(id);
 const states = {
-  ok: ["接続済み", "Usugami にスクロール位置を送信しています。"],
-  error: ["Usugami が見つかりません", "Usugami アプリが起動しているか確認してください。"],
-  badkey: ["接続キーが一致しません", "Usugami で「接続キーをコピー」し、貼り付け直してください。"],
-  nokey: ["接続キーが未設定です", "Usugami の「接続キーをコピー」で取得したキーを貼り付けてください。"],
-  storage: ["接続キーを読み書きできません", "ブラウザーを最新版に更新し、拡張機能を再読み込みしてください。"],
-  // Tabs opened before the extension was added, reloaded or updated have no content script until they are reloaded.
-  idle: ["待機中", "HTTP/HTTPS のページを表示すると自動で接続します。ページを表示していても待機中のままなら、そのページを再読み込み（F5）してください。拡張機能の追加・更新の直後は、開いていたタブの再読み込みが必要です。"]
+  ok: ["追従中", "描画中もホイールでスクロールできます。リンクを押すときは Ctrl + Alt + A で操作に戻ります。"],
+  connecting: ["接続しています", "アプリで「ページ追従」をオンにしておいてください。"],
+  picking: ["枠を選んでください", "この画面を閉じて、ページ内の青い枠をクリックします。Esc で中止できます。"],
+  error: ["アプリに接続できません", "Usugami で「ページ追従」をオンにして、もう一度開始してください。"],
+  expired: ["接続が切れました", "アプリで「ページ追従」を確認し、もう一度開始してください。"],
+  busy: ["別のページが追従中です", "ほかのブラウザーで追従を停止してから、もう一度開始してください。"],
+  badkey: ["接続先を確認できません", "キーは1回限りです。アプリで「接続キーをコピー」を押し、1分以内に貼り直して開始してください。"],
+  nokey: ["初回の接続", "ページ全体を動かす場合は、キーを貼り付けたあとに「このページで開始」を押します。"],
+  idle: ["追従は停止中です", "アプリで「ページ追従」をオンにして、追従する範囲を選びます。"],
+  blocked: ["このページでは使えません", "通常のWebページで開いてください。設定画面、PDF、シークレットウィンドウでは使えません。"],
+  removed: ["選んだ枠が見つかりません", "ページの表示が変わりました。もう一度、枠を選んでください。"],
+  storage: ["キーを保存できません", "ブラウザーを再起動して、接続キーを登録し直してください。"]
 };
-const valid = value => typeof value === "string" && value.length === 32 && /^[a-f0-9]{32}$/.test(value);
-
-async function readKey() {
-  if (!await storageReady) throw new Error("Connection key storage is unavailable");
-  return chrome.storage.local.get("connectionKey");
+let editing = false, busy = false, current = null, confirming = false, generation = 0;
+function showStatus(result) {
+  current = result;
+  const state = Object.hasOwn(states, result.state) ? result.state : "error";
+  element("statusCard").dataset.state = state;
+  element("stateTitle").textContent = states[state][0];
+  element("stateDetail").textContent = states[state][1];
+  element("pairing").hidden = result.active || (result.paired && !editing && state !== "badkey");
+  element("manage").hidden = !result.paired || result.active;
+  element("change").textContent = editing ? "取消" : "変更";
+  element("actions").hidden = !!result.active;
+  element("stop").hidden = !result.active;
+  for (const id of ["start", "pick", "stop", "change", "forget"]) element(id).disabled = busy;
 }
-
-async function refresh() {
-  const sequence = ++refreshSequence;
-  let state = "idle";
+function feedback(text) {
+  element("message").textContent = text || "";
+  element("message").hidden = !text;
+}
+function resetConfirm() { confirming = false; element("forget").textContent = "登録解除"; }
+async function request(message) {
+  const index = ++generation;
   try {
-    const { connectionKey } = await readKey();
-    if (!valid(connectionKey)) state = "nokey";
-    else {
-      try {
-        const status = await chrome.runtime.sendMessage({ type: "usugami-status" });
-        // Pages send a heartbeat every second, so an old result means nothing is talking to Usugami right now.
-        if (Object.hasOwn(states, status?.state) && Number.isFinite(status.at) && Date.now() - status.at >= 0 && Date.now() - status.at < 5000) state = status.state;
-      } catch (_) { /* Service worker not running yet. */ }
+    const result = await chrome.runtime.sendMessage(message);
+    if (index !== generation || !result) return;
+    if (message.type === "usugami-start" && result.active && result.paired && !result.invalid) {
+      editing = false;
+      element("key").value = "";
     }
-  } catch (_) { state = "storage"; }
-  if (sequence !== refreshSequence) return;
-  card.dataset.state = state;
-  document.getElementById("stateTitle").textContent = states[state][0];
-  document.getElementById("stateDetail").textContent = states[state][1];
-}
-
-readKey().then(result => { if (!key.value && valid(result.connectionKey)) key.value = result.connectionKey; }).catch(() => {
-  message.className = "error"; message.textContent = "接続設定を読み込めませんでした。拡張機能を再読み込みしてください。";
-});
-document.getElementById("reveal").addEventListener("click", event => {
-  const show = key.type === "password";
-  key.type = show ? "text" : "password";
-  event.currentTarget.textContent = show ? "隠す" : "表示";
-  event.currentTarget.setAttribute("aria-pressed", String(show));
-});
-document.getElementById("settings").addEventListener("submit", async event => {
-  event.preventDefault();
-  if (saving) return;
-  const value = key.value.trim().toLowerCase();
-  if (!valid(value)) { message.className = "error"; message.textContent = "Usugami でコピーした32文字の接続キーを入力してください。"; return; }
-  key.value = value;
-  saving = true;
-  try {
-    if (!await storageReady) throw new Error("Connection key storage is unavailable");
-    await chrome.storage.local.set({ connectionKey: value });
-    message.className = ""; message.textContent = "保存しました。対象のページに戻ると自動的に接続します。";
-    void refresh();
+    if (result.invalid) feedback("32文字の接続キーを貼り付けてください。");
+    showStatus(result);
+    if (message.pick && result.active) window.close();
   } catch (_) {
-    message.className = "error"; message.textContent = "保存できませんでした。拡張機能を再読み込みしてから、もう一度お試しください。";
-  } finally { saving = false; }
+    if (index === generation) showStatus({ state: "error", paired: current?.paired, active: false });
+  }
+}
+async function change(message) {
+  if (busy) return;
+  busy = true; resetConfirm(); feedback("");
+  if (current) showStatus(current);
+  try { await request(message); }
+  finally { busy = false; if (current) showStatus(current); }
+}
+function start(pick) {
+  const message = { type: "usugami-start", pick };
+  if (!element("pairing").hidden) {
+    const value = element("key").value.trim().toLowerCase();
+    if (!/^[a-f0-9]{32}$/.test(value)) {
+      feedback("アプリからコピーした32文字の接続キーを貼り付けてください。");
+      element("key").focus(); return;
+    }
+    message.key = value;
+    element("key").value = "";
+  }
+  void change(message);
+}
+element("settings").addEventListener("submit", event => { event.preventDefault(); start(false); });
+element("pick").addEventListener("click", () => start(true));
+element("stop").addEventListener("click", () => change({ type: "usugami-stop" }));
+element("change").addEventListener("click", () => {
+  resetConfirm(); editing = !editing; feedback(""); element("key").value = ""; showStatus(current);
+  if (editing) element("key").focus();
 });
-void refresh();
+element("forget").addEventListener("click", () => {
+  if (!confirming) {
+    confirming = true; element("forget").textContent = "解除する";
+    feedback("解除すると次回は接続キーの入力が必要です。もう一度押すと解除します。");
+    return;
+  }
+  editing = false; element("key").value = "";
+  void change({ type: "usugami-forget" });
+});
+function refresh() { if (!busy) void request({ type: "usugami-status" }); }
+window.addEventListener("pagehide", () => { element("key").value = ""; });
+refresh();
 setInterval(refresh, 1000);
